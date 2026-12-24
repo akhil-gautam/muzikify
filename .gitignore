@@ -1,0 +1,5 @@
+node_modules/
+dist/
+target/
+public/engine.wasm
+.DS_Store
