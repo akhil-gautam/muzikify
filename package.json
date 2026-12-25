@@ -7,19 +7,24 @@
   "scripts": {
     "wasm": "bash scripts/build-wasm.sh",
     "dev": "npm run wasm && vite",
-    "build": "npm run wasm && tsc --noEmit && vite build",
+    "build": "npm run wasm && tsc --noEmit && tsc --noEmit -p server && vite build",
     "preview": "vite preview",
     "test": "bash scripts/build-wasm.sh test",
     "test:project": "npm run wasm && node --no-warnings tests/project.mjs",
+    "test:api": "npm run wasm && node --no-warnings tests/api.mjs",
     "test:browser": "npm run wasm && node tests/browser.mjs",
     "test:sound": "npm run wasm && node --no-warnings tests/sound.mjs",
     "measure": "npm run wasm && node --no-warnings tests/measure.mjs"
   },
   "dependencies": {
+    "@modelcontextprotocol/server": "^2.6.0",
     "react": "^19.3.1",
-    "react-dom": "^19.3.1"
+    "react-dom": "^19.3.1",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@modelcontextprotocol/client": "^2.6.0",
+    "@types/node": "^24.19.5",
     "@types/react": "^19.3.4",
     "@types/react-dom": "^19.3.0",
     "@vitejs/plugin-react": "^6.4.0",

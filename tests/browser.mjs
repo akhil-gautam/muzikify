@@ -3,12 +3,15 @@
 import fs from 'node:fs'
 import os from 'node:os'
 import path from 'node:path'
-import { createServer } from 'vite'
 import puppeteer from 'puppeteer-core'
 import { arrangeFor, PIECES } from '../src/demo/pieces.ts'
 import { INSTRUMENTS } from '../src/audio/instruments.ts'
 import { readMidi, writeMidi } from '../src/project/midiFile.ts'
 import { newClip, newProject, newTrack } from '../src/project/model.ts'
+
+// These pages must not share songs with each other, or with the real library.
+process.env.MUZIKIFY_API = 'off'
+const { createServer } = await import('vite')
 
 const CHROME = process.env.CHROME ?? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
 const PARALLEL = 5

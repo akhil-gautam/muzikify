@@ -1,9 +1,6 @@
 import { memo, useEffect, useMemo, useRef, useState, type PointerEvent } from 'react'
 import { FAMILIES, INSTRUMENTS } from '../audio/instruments.ts'
-import {
-  addClip, addTrack, clipEnd, copyClip, duplicateClips, findClip, moveClips, newClip, newId, newTrack, removeClips, songEnd, splitClips,
-  trackOfClip, trimEnd, trimStart, updateClips, updateTrack, type Clip, type Track,
-} from '../project/model.ts'
+import { clipEnd, findClip, songEnd, trackOfClip, type Clip, type Track } from '../project/model.ts'
 import {
   command, drag, Field, Icon, isCommand, isTyping, Menu, MenuItem, newGesture, toFader, toGain, toPercent, useFrame, useSong, useStudio, useTransport, useUi,
 } from './studio.tsx'
@@ -11,9 +8,6 @@ import {
 const HEADER = 216
 const ROW = 62
 const SNAPS = [['Bar', 0], ['Beat', 1], ['½ beat', 0.5], ['¼ beat', 0.25], ['Off', 0.01]] as const
-
-/** Copied clips, with how many tracks below the first each one was. */
-let clipboard: { clip: Clip; row: number }[] = []
 
 const Preview = memo(({ clip, px }: { clip: Clip; px: number }) => {
   const shape = useMemo(() => {
@@ -31,46 +25,33 @@ const Preview = memo(({ clip, px }: { clip: Clip; px: number }) => {
 })
 
 function TrackHeader({ track }: { track: Track }) {
-  const { store, transport } = useStudio()
+  const { act, transport } = useStudio()
   const selected = useUi((u) => u.trackId === track.id)
-  const { recording } = useTransport()
+  const recording = useTransport((t) => t.recording)
   const level = useRef<HTMLDivElement>(null)
   useFrame(() => { level.current!.style.clipPath = `inset(0 ${100 - toPercent(transport.engine.trackPeak(track.slot))}% 0 0)` })
-  const set = (patch: Partial<Track>, gesture?: string) => store.edit((p) => updateTrack(p, track.id, patch), gesture)
-  const move = (by: number) => store.edit((p) => {
-    const at = p.tracks.findIndex((t) => t.id === track.id)
-    if (!p.tracks[at + by]) return p
-    const tracks = p.tracks.toSpliced(at, 1)
-    return { ...p, tracks: tracks.toSpliced(at + by, 0, p.tracks[at]) }
-  })
-  const duplicate = () => {
-    try {
-      const copy = { ...track, id: newId(), slot: newTrack(store.project.tracks, track.instrument).slot, name: `${track.name} copy`, clips: track.clips.map((c) => copyClip(c)) }
-      store.edit((p) => ({ ...p, tracks: p.tracks.toSpliced(p.tracks.findIndex((t) => t.id === track.id) + 1, 0, copy) }))
-      store.select({ trackId: copy.id })
-    } catch (e) { store.select({ notice: (e as Error).message }) }
-  }
+  const trackId = track.id
   return (
     <div className={`track-header${selected ? ' selected' : ''}`} style={{ borderLeftColor: track.color }}
-      onPointerDown={() => { if (!selected) store.select({ trackId: track.id }) }}>
+      onPointerDown={() => { if (!selected) act('select', { trackId }) }}>
       <div className="track-line">
         {selected && recording && <span className="recording" title="Recording" />}
-        <Field className="track-name" label="Track name" value={track.name} onCommit={(name) => set({ name })} />
-        <button className="mute" title="Mute" aria-label={`Mute ${track.name}`} aria-pressed={track.mute} onClick={() => set({ mute: !track.mute })}>M</button>
-        <button className="solo" title="Solo" aria-label={`Solo ${track.name}`} aria-pressed={track.solo} onClick={() => set({ solo: !track.solo })}>S</button>
+        <Field className="track-name" label="Track name" value={track.name} onCommit={(name) => act('update_track', { trackId, name: name.slice(0, 200) })} />
+        <button className="mute" title="Mute" aria-label={`Mute ${track.name}`} aria-pressed={track.mute} onClick={() => act('update_track', { trackId, mute: !track.mute })}>M</button>
+        <button className="solo" title="Solo" aria-label={`Solo ${track.name}`} aria-pressed={track.solo} onClick={() => act('update_track', { trackId, solo: !track.solo })}>S</button>
         <Menu label={<Icon name="more" />} title={`${track.name}: more`}>
           {() => <>
-            <MenuItem onClick={duplicate}>Duplicate track</MenuItem>
-            <MenuItem onClick={() => move(-1)}>Move up</MenuItem>
-            <MenuItem onClick={() => move(1)}>Move down</MenuItem>
+            <MenuItem onClick={() => act('duplicate_track', { trackId })}>Duplicate track</MenuItem>
+            <MenuItem onClick={() => act('move_track', { trackId, by: -1 })}>Move up</MenuItem>
+            <MenuItem onClick={() => act('move_track', { trackId, by: 1 })}>Move down</MenuItem>
             <hr />
-            <MenuItem onClick={() => store.edit((p) => ({ ...p, tracks: p.tracks.filter((t) => t.id !== track.id) }))}>Delete track</MenuItem>
+            <MenuItem onClick={() => act('delete_track', { trackId })}>Delete track</MenuItem>
           </>}
         </Menu>
       </div>
       <div className="track-line">
         <input type="range" min="0" max="1" step="0.005" value={toFader(track.volume)} aria-label={`${track.name} volume`} title="Volume"
-          onChange={(e) => set({ volume: toGain(Number(e.target.value)) }, `volume ${track.id}`)} onDoubleClick={() => set({ volume: 1 })} />
+          onChange={(e) => act('update_track', { trackId, volume: toGain(Number(e.target.value)) }, `volume ${trackId}`)} onDoubleClick={() => act('update_track', { trackId, volume: 1 })} />
         <div className="bar" aria-hidden="true"><div ref={level} /></div>
       </div>
     </div>
@@ -87,15 +68,15 @@ const ClipBox = memo(({ clip, color, px, selected, open }: { clip: Clip; color: 
 ))
 
 export function Arrangement() {
-  const { store, transport } = useStudio()
+  const { store, transport, act } = useStudio()
   const tracks = useSong((p) => p.tracks)
   const bar = useSong((p) => p.beatsPerBar)
   const loop = useSong((p) => p.loop)
   const end = useSong(songEnd)
   const clipIds = useUi((u) => u.clipIds)
   const openClip = useUi((u) => u.openClip)
-  const [px, setPx] = useState(22)
-  const [snapTo, setSnapTo] = useState<number>(0)
+  const px = useUi((u) => u.arrangeZoom)
+  const snapTo = useUi((u) => u.snap)
   const [marquee, setMarquee] = useState<{ x: number; y: number; w: number; h: number } | null>(null)
   const scroller = useRef<HTMLDivElement>(null)
   const content = useRef<HTMLDivElement>(null)
@@ -106,7 +87,7 @@ export function Arrangement() {
   const beats = Math.max(32, Math.ceil(end / bar) + 8) * bar
   const labelEvery = [1, 2, 4, 8, 16, 32, 64].find((n) => n * bar * px >= 44) ?? 128
   const beatAt = (x: number) => (x - content.current!.getBoundingClientRect().left - HEADER) / px
-  const select = (ids: Iterable<string>) => store.select({ clipIds: new Set(ids) })
+  const select = (ids: Iterable<string>) => act('select', { clipIds: [...ids] })
 
   useFrame(() => {
     const x = Math.max(0, transport.position) * px
@@ -119,7 +100,7 @@ export function Arrangement() {
     const next = Math.min(160, Math.max(3, px * factor))
     const s = scroller.current!
     const keep = at * px - s.scrollLeft
-    setPx(next)
+    act('set_view', { arrangeZoom: next })
     requestAnimationFrame(() => { s.scrollLeft = at * next - keep })
   }
   const zoomRef = useRef(zoom)
@@ -148,33 +129,31 @@ export function Arrangement() {
       if (!next.delete(id)) next.add(id)
       ids = next
     } else if (!ids.has(id)) ids = new Set([id])
-    store.select({ clipIds: ids, trackId: track.id, openClip: ids.has(id) ? id : ui.openClip, focus: 'arrangement' })
+    act('select', { clipIds: [...ids], trackId: track.id, openClip: ids.has(id) ? id : ui.openClip })
     if (!ids.has(id)) return
     const gesture = newGesture()
     const from = beatAt(e.clientX)
     if (edge) {
-      const one = new Set([id])
       drag(e, (m) => {
         const by = beatAt(m.clientX) - from
-        store.edit((p) => updateClips(p, one, (c) => (edge === 'left' ? trimStart(c, snap(clip.start + by)) : trimEnd(c, snap(clipEnd(clip) + by)))), gesture)
+        act('trim_clip', { clipId: id, ...(edge === 'left' ? { start: snap(clip.start + by) } : { end: snap(clipEnd(clip) + by) }) }, gesture)
       })
       return
     }
     drag(e, (m) => {
       const to = snap(clip.start + beatAt(m.clientX) - from)
       const over = document.elementsFromPoint(m.clientX, m.clientY).map((el) => (el as HTMLElement).dataset?.row).find(Boolean)
-      store.edit((p) => {
-        const now = findClip(p, id)
-        const row = p.tracks.findIndex((t) => t.clips.some((c) => c.id === id))
-        return now ? moveClips(p, ids, to - now.start, over === undefined ? 0 : Number(over) - row) : p
-      }, gesture)
+      const now = findClip(store.project, id)
+      if (!now) return
+      const row = store.project.tracks.findIndex((t) => t.clips.includes(now))
+      act('move_clips', { clipIds: [...ids], beats: to - now.start, tracks: over === undefined ? 0 : Number(over) - row }, gesture)
       const trackId = trackOfClip(store.project, id)?.id
-      if (trackId && trackId !== store.ui.trackId) store.select({ trackId })
+      if (trackId && trackId !== store.ui.trackId) act('select', { trackId })
     }, (moved) => { if (!moved && !e.shiftKey) select([id]) })
   }
 
   const pressLane = (e: PointerEvent, trackId: string) => {
-    store.select({ trackId, clipIds: e.shiftKey ? store.ui.clipIds : new Set(), focus: 'arrangement' })
+    act('select', { trackId, clipIds: e.shiftKey ? [...store.ui.clipIds] : [] })
     const box = content.current!.getBoundingClientRect()
     const [x0, y0] = [e.clientX - box.left, e.clientY - box.top]
     const before = store.ui.clipIds
@@ -204,17 +183,14 @@ export function Arrangement() {
     const el = e.target as HTMLElement
     const clip = el.closest<HTMLElement>('[data-clip]')
     const lane = el.closest<HTMLElement>('[data-track]')
-    if (clip) store.select({ openClip: clip.dataset.clip!, tab: 'roll', focus: 'roll' })
-    else if (lane) {
-      const made = newClip(Math.floor(beatAt(e.clientX) / bar) * bar, bar, tracks.find((t) => t.id === lane.dataset.track)!.name)
-      store.edit((p) => addClip(p, lane.dataset.track!, made))
-      store.select({ clipIds: new Set([made.id]), openClip: made.id, tab: 'roll', focus: 'roll' })
-    }
+    if (clip) act('select', { openClip: clip.dataset.clip! })
+    else if (lane) act('add_clip', { trackId: lane.dataset.track!, start: Math.max(0, Math.floor(beatAt(e.clientX) / bar) * bar), length: bar })
+    if (clip || lane) act('set_view', { tab: 'roll', focus: 'roll' })
   }
 
   const pressRuler = (e: PointerEvent) => {
     if (e.button !== 0) return
-    const to = (x: number) => transport.seek(e.altKey ? Math.max(0, beatAt(x)) : snap(beatAt(x)))
+    const to = (x: number) => act('seek', { beat: e.altKey ? Math.max(0, beatAt(x)) : snap(beatAt(x)) })
     to(e.clientX)
     drag(e, (m) => to(m.clientX))
   }
@@ -233,44 +209,28 @@ export function Arrangement() {
       else if (mode === 'end') end = Math.max(snap(at), start + grid)
       else if (mode === 'move') { start = snap(loop.start + at - from); end = start + loop.end - loop.start }
       else [start, end] = [Math.floor(Math.max(0, Math.min(from, at)) / grid) * grid, Math.ceil(Math.max(from, at) / grid) * grid]
-      store.edit((p) => ({ ...p, loop: { on: true, start: Math.max(0, start), end } }), gesture)
-    }, (moved) => { if (!moved) store.edit((p) => ({ ...p, loop: { ...p.loop, on: !p.loop.on } })) })
+      act('set_loop', { on: true, start: Math.max(0, start), end }, gesture)
+    }, (moved) => { if (!moved) act('set_loop', { on: !store.project.loop.on }) })
   }
 
+  const some = () => store.ui.clipIds.size > 0
   const actions = {
-    remove: () => store.edit((p) => removeClips(p, store.ui.clipIds)),
-    split: () => store.edit((p) => splitClips(p, store.ui.clipIds, transport.position)),
-    duplicate: () => {
-      const [next, made] = duplicateClips(store.project, store.ui.clipIds)
-      store.edit(() => next)
-      if (made.size) select(made)
-    },
-    copy: () => {
-      const found = store.project.tracks.flatMap((t, row) => t.clips.filter((c) => store.ui.clipIds.has(c.id)).map((clip) => ({ clip, row })))
-      if (!found.length) return
-      const first = Math.min(...found.map((f) => f.row)), start = Math.min(...found.map((f) => f.clip.start))
-      clipboard = found.map((f) => ({ clip: { ...f.clip, start: f.clip.start - start }, row: f.row - first }))
-    },
-    paste: () => {
-      const { project, ui } = store
-      const row = project.tracks.findIndex((t) => t.id === ui.trackId)
-      if (row < 0 || !clipboard.length) return
-      const at = snap(transport.position)
-      const made = clipboard.map((c) => ({ row: Math.min(project.tracks.length - 1, row + c.row), clip: copyClip(c.clip, at) }))
-      store.edit((p) => made.reduce((p, m) => addClip(p, p.tracks[m.row].id, m.clip), p))
-      select(made.map((m) => m.clip.id))
-      transport.seek(at + Math.max(...clipboard.map((c) => clipEnd(c.clip))))
-    },
+    remove: () => { if (some()) act('delete_clips') },
+    split: () => { if (some()) act('split_clips') },
+    duplicate: () => { if (some()) act('duplicate_clips') },
+    copy: () => { if (some()) act('copy_clips') },
+    cut: () => { if (some()) act('cut_clips') },
+    paste: () => act('paste_clips', { at: snap(transport.position) }),
     all: () => select(store.project.tracks.flatMap((t) => t.clips.map((c) => c.id))),
   }
-  const act = useRef(actions)
-  act.current = actions
+  const latest = useRef(actions)
+  latest.current = actions
   useEffect(() => {
     const down = (e: KeyboardEvent) => {
       if (store.ui.focus !== 'arrangement' || isTyping(e.target)) return
-      const a = act.current
+      const a = latest.current
       const run = isCommand(e)
-        ? { a: a.all, c: a.copy, x: () => { a.copy(); a.remove() }, v: a.paste, d: a.duplicate, e: a.split }[e.key.toLowerCase()]
+        ? { a: a.all, c: a.copy, x: a.cut, v: a.paste, d: a.duplicate, e: a.split }[e.key.toLowerCase()]
         : { Delete: a.remove, Backspace: a.remove }[e.key]
       if (!run) return
       e.preventDefault()
@@ -280,17 +240,12 @@ export function Arrangement() {
     return () => removeEventListener('keydown', down)
   }, [store])
 
-  const create = (name: string) => {
-    try {
-      const track = newTrack(store.project.tracks, name)
-      store.edit((p) => addTrack(p, track))
-      store.select({ trackId: track.id })
-      requestAnimationFrame(() => scroller.current?.scrollTo({ top: 1e6 }))
-    } catch (e) { store.select({ notice: (e as Error).message }) }
+  const create = (instrument: string) => {
+    if (act('add_track', { instrument })) requestAnimationFrame(() => scroller.current?.scrollTo({ top: 1e6 }))
   }
 
   return (
-    <section className="arrangement" aria-label="Arrangement" onPointerDownCapture={() => { if (store.ui.focus !== 'arrangement') store.select({ focus: 'arrangement' }) }}>
+    <section className="arrangement" aria-label="Arrangement" onPointerDownCapture={() => { if (store.ui.focus !== 'arrangement') act('set_view', { focus: 'arrangement' }) }}>
       <div className="toolbar">
         <select className="add-track" aria-label="Add a track" value="" onChange={(e) => { create(e.target.value); e.target.blur() }}>
           <option value="" disabled>+ Add track</option>
@@ -304,7 +259,7 @@ export function Arrangement() {
         <button className="duplicate" onClick={actions.duplicate} disabled={!clipIds.size} title={`Repeat the selected clips (${command('D')})`}>Duplicate</button>
         <button className="delete" onClick={actions.remove} disabled={!clipIds.size} title="Delete the selected clips (Delete)">Delete</button>
         <label className="field push">Snap
-          <select value={snapTo} onChange={(e) => { setSnapTo(Number(e.target.value)); e.target.blur() }}>
+          <select value={snapTo} onChange={(e) => { act('set_view', { snap: Number(e.target.value) }); e.target.blur() }}>
             {SNAPS.map(([name, value]) => <option key={name} value={value}>{name}</option>)}
           </select>
         </label>

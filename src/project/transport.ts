@@ -3,11 +3,21 @@ import { recordInto, songEnd } from './model.ts'
 import type { Store } from './store.ts'
 import { Param, syncProject } from './sync.ts'
 
-export interface TransportState { playing: boolean; recording: boolean }
+export interface TransportState {
+  playing: boolean
+  recording: boolean
+  /** Keys being held, by hand or by a demo piece, and the sustain pedal. */
+  keys: ReadonlySet<number>
+  pedal: boolean
+}
+
+/** Playback as the interface sees it. Changes go through commands (src/api). */
+export type TransportView = Pick<Transport, 'state' | 'position' | 'subscribe' | 'preview'>
+  & { engine: Pick<Engine, 'peaks' | 'trackPeak' | 'voices' | 'latencyMs' | 'context'> }
 
 /** Plays and records the song, and routes live playing to the chosen track. */
 export class Transport {
-  state: TransportState = { playing: false, recording: false }
+  state: TransportState = { playing: false, recording: false, keys: new Set(), pedal: false }
   /** Where playback starts, and returns to when stopped. */
   private from = 0
   private countIn = 0
@@ -39,8 +49,8 @@ export class Transport {
     this.listeners.add(listener)
     return () => { this.listeners.delete(listener) }
   }
-  private set(state: TransportState) {
-    this.state = state
+  private set(state: Partial<TransportState>) {
+    this.state = { ...this.state, ...state }
     this.listeners.forEach((l) => l())
   }
 
@@ -100,14 +110,9 @@ export class Transport {
     this.set({ playing: false, recording: false })
   }
 
-  toggle() {
-    if (this.state.playing) this.stop()
-    else void this.play()
-  }
-
   /** Starts recording, or joins in or out while playing. */
-  record() {
-    if (!this.state.playing) return void this.play(true)
+  async record() {
+    if (!this.state.playing) return this.play(true)
     if (this.state.recording) return this.stop()
     this.takes++
     this.clip = null
@@ -143,6 +148,7 @@ export class Transport {
     const { slot } = this
     if (slot === undefined) return
     if (this.held.has(note)) this.noteOff(note)
+    this.set({ keys: new Set(this.state.keys).add(note) })
     this.engine.noteOn(slot, note, velocity)
     this.held.set(note, { slot, velocity, start: this.moment() })
   }
@@ -151,11 +157,13 @@ export class Transport {
     const h = this.held.get(note)
     if (!h) return
     this.held.delete(note)
+    this.set({ keys: new Set(this.held.keys()) })
     this.engine.noteOff(h.slot, note)
     this.recordNote(note, h, this.heard)
   }
 
   sustain(down: boolean) {
+    if (down !== this.state.pedal) this.set({ pedal: down })
     if (this.pedal) {
       this.engine.sustain(this.pedal.slot, false)
       this.recordPedal(this.heard)

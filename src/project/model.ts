@@ -58,6 +58,8 @@ export interface Project {
 export const COLORS = ['#e8a33d', '#5fb1a2', '#d9735e', '#7f9fe0', '#b98bd6', '#9dbb58', '#d983a6', '#5aaed0']
 
 export const newId = () => Math.random().toString(36).slice(2, 11)
+/** Ids are also file names on the server, so only safe ones are kept. */
+export const isId = (v: unknown): v is string => typeof v === 'string' && /^[\w-]{1,64}$/.test(v)
 
 export const instrumentOf = (track: Track): Instrument =>
   INSTRUMENTS.find((i) => i.name === track.instrument) ?? INSTRUMENTS[0]
@@ -240,6 +242,9 @@ export function flatten(p: Project): Float32Array<ArrayBuffer> {
   return new Float32Array(rows.flat())
 }
 
+export const fileName = (p: Project, extension: string) =>
+  `${p.name.replace(/[\\/:*?"<>|]+/g, ' ').trim() || 'Untitled song'}.${extension}`
+
 /** Checks a project read from a file. Throws if it is not one; repairs odd values. */
 export function readProject(data: unknown): Project {
   const fail = () => { throw new Error('This is not a Muzikify project.') }
@@ -250,12 +255,23 @@ export function readProject(data: unknown): Project {
     typeof v === 'number' && Number.isFinite(v) ? Math.min(high, Math.max(low, v)) : otherwise
   const text = (v: unknown, otherwise: string) => (typeof v === 'string' && v ? v.slice(0, 200) : otherwise)
   const FOREVER = 1e6
+  /** Keeps ids, so that what API clients know a clip by still works after a reload. */
+  const keepIds = () => {
+    const seen = new Set<string>()
+    return (v: unknown) => {
+      const id = isId(v) && !seen.has(v) ? v : newId()
+      seen.add(id)
+      return id
+    }
+  }
+  const [trackId, clipId] = [keepIds(), keepIds()]
   const tracks: Track[] = []
   for (const t of p.tracks.slice(0, MAX_TRACKS)) {
     const known = INSTRUMENTS.some((i) => i.name === t.instrument)
     const base = newTrack(tracks, known ? t.instrument : INSTRUMENTS[0].name)
     tracks.push({
       ...base,
+      id: trackId(t.id),
       name: text(t.name, base.name),
       color: /^#[0-9a-f]{6}$/i.test(t.color) ? t.color : base.color,
       settings: Object.fromEntries(Object.entries(t.settings ?? {}).map(([name, values]) =>
@@ -263,11 +279,11 @@ export function readProject(data: unknown): Project {
       volume: num(t.volume, 0, 4, base.volume), pan: num(t.pan, -1, 1, 0), mute: !!t.mute, solo: !!t.solo,
       eq: [0, 1, 2].map((i) => num(t.eq?.[i], -24, 24, 0)) as Track['eq'],
       compressor: num(t.compressor, 0, 1, 0), reverb: num(t.reverb, 0, 1, 0.3), echo: num(t.echo, 0, 1, 0),
-      clips: (Array.isArray(t.clips) ? t.clips : []).map((c) => ({
-        id: newId(), name: text(c.name, base.name), start: num(c.start, 0, FOREVER, 0), offset: num(c.offset, 0, FOREVER, 0),
+      clips: (Array.isArray(t.clips) ? t.clips : []).map((c, _, __, noteId = keepIds()) => ({
+        id: clipId(c.id), name: text(c.name, base.name), start: num(c.start, 0, FOREVER, 0), offset: num(c.offset, 0, FOREVER, 0),
         length: num(c.length, MIN_CLIP, FOREVER, 4),
         notes: (Array.isArray(c.notes) ? c.notes : []).map((n) => ({
-          id: newId(), start: num(n.start, 0, FOREVER, 0), length: num(n.length, 0.001, FOREVER, 1),
+          id: noteId(n.id), start: num(n.start, 0, FOREVER, 0), length: num(n.length, 0.001, FOREVER, 1),
           pitch: Math.round(num(n.pitch, 0, 127, 60)), velocity: num(n.velocity, 0.01, 1, 0.7),
         })),
         pedals: (Array.isArray(c.pedals) ? c.pedals : []).map((d) => ({ start: num(d.start, 0, FOREVER, 0), end: num(d.end, 0, FOREVER, 0) })),
@@ -275,7 +291,7 @@ export function readProject(data: unknown): Project {
     })
   }
   return {
-    format: 'muzikify', version: 1, id: text(p.id, newId()), name: text(p.name, 'Untitled song'), bpm: num(p.bpm, 20, 400, 120),
+    format: 'muzikify', version: 1, id: isId(p.id) ? p.id : newId(), name: text(p.name, 'Untitled song'), bpm: num(p.bpm, 20, 400, 120),
     beatsPerBar: Math.round(num(p.beatsPerBar, 1, 16, 4)),
     loop: { on: !!p.loop?.on, start: num(p.loop?.start, 0, FOREVER, 0), end: num(p.loop?.end, 0, FOREVER, 16) },
     volume: num(p.volume, 0, 4, 0.8), tracks,

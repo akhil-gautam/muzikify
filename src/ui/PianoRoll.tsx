@@ -1,7 +1,6 @@
 import { useEffect, useMemo, useRef, useState, type PointerEvent } from 'react'
-import {
-  barCeil, findClip, instrumentOf, newId, quantize, trackOfClip, updateClips, type Clip, type Note,
-} from '../project/model.ts'
+import { findClip, instrumentOf, trackOfClip, type Clip, type Note } from '../project/model.ts'
+import type { Input } from '../api/index.ts'
 import { command, drag, isCommand, isTyping, newGesture, useFrame, useSong, useStudio, useUi } from './studio.tsx'
 
 const HIGH = 108, LOW = 21
@@ -10,8 +9,6 @@ const GRIDS = [['1/4', 1], ['1/8', 0.5], ['1/8 triplet', 1 / 3], ['1/16', 0.25],
 const NAMES = ['C', 'C♯', 'D', 'D♯', 'E', 'F', 'F♯', 'G', 'G♯', 'A', 'A♯', 'B']
 const isBlack = (p: number) => NAMES[p % 12].length > 1
 const clamp = (v: number, low: number, high: number) => Math.min(high, Math.max(low, v))
-
-let clipboard: Note[] = []
 
 export function PianoRoll() {
   const open = useUi((u) => u.openClip)
@@ -22,22 +19,24 @@ export function PianoRoll() {
 }
 
 function Roll({ clip, trackId }: { clip: Clip; trackId: string }) {
-  const { store, transport } = useStudio()
+  const { store, transport, act } = useStudio()
   const track = useSong((p) => p.tracks.find((t) => t.id === trackId)!)
   const bar = useSong((p) => p.beatsPerBar)
+  const clipId = clip.id
   const instrument = instrumentOf(track)
   const names = instrument.drums?.names
   const KEYS = names ? 116 : 52
-  const [tool, setTool] = useState<'draw' | 'select'>('draw')
-  const [grid, setGrid] = useState(0.25)
-  const [px, setPx] = useState(() => clamp(900 / clip.length, 28, 90))
-  const [chosen, setChosen] = useState<ReadonlySet<string>>(new Set())
+  const tool = useUi((u) => u.tool)
+  const grid = useUi((u) => u.grid)
+  const [fits] = useState(() => clamp(900 / clip.length, 28, 90))
+  const px = useUi((u) => u.rollZoom) ?? fits
+  const chosen = useUi((u) => u.noteIds)
+  const setChosen = (ids: Iterable<string>) => act('select', { noteIds: [...ids] })
   const [marquee, setMarquee] = useState<{ x: number; y: number; w: number; h: number } | null>(null)
   const scroller = useRef<HTMLDivElement>(null)
   const canvas = useRef<HTMLCanvasElement>(null)
   /** New notes take the length and loudness of the last one touched. */
   const last = useRef({ length: 0.5, velocity: 0.7 })
-  const ids = useMemo(() => new Set([clip.id]), [clip.id])
 
   const visible = useMemo(() => clip.notes.filter((n) => n.start >= clip.offset - 1e-6 && n.start < clip.offset + clip.length - 1e-6), [clip])
   const width = KEYS + (clip.length + bar) * px
@@ -52,14 +51,8 @@ function Roll({ clip, trackId }: { clip: Clip; trackId: string }) {
     // Only when a clip is opened: this must not jump about during editing.
   }, [])
 
-  const change = (edit: (notes: Note[]) => Note[], gesture: string | null = null) =>
-    store.edit((p) => updateClips(p, ids, (c) => {
-      const notes = edit(c.notes)
-      if (notes === c.notes) return c
-      // Notes placed past the end make the clip longer.
-      const end = Math.max(0, ...notes.filter((n) => !c.notes.includes(n)).map((n) => n.start - c.offset + 0.001))
-      return { ...c, notes, length: end > c.length ? barCeil(c.start + end, bar) - c.start : c.length }
-    }), gesture)
+  /** Gives notes new values. */
+  const update = (notes: Input<'update_notes'>['notes'], gesture: string) => act('update_notes', { clipId, notes }, gesture)
   const picked = () => clip.notes.filter((n) => chosen.has(n.id))
 
   // Drawing. Positions are in the canvas; the scroller moves what it shows.
@@ -215,24 +208,24 @@ function Roll({ clip, trackId }: { clip: Clip; trackId: string }) {
     ;(document.activeElement as HTMLElement | null)?.blur()
     if (e.button === 2) {
       const hit = noteAt(at)
-      if (hit) change((notes) => notes.filter((n) => n.id !== hit.note.id))
+      if (hit) act('delete_notes', { clipId, noteIds: [hit.note.id] })
       return
     }
     if (e.button !== 0) return
     if (at.area === 'ruler') {
-      const to = (m: { clientX: number; clientY: number }) => transport.seek(clip.start + Math.max(0, snap(locate(m).beat)))
+      const to = (m: { clientX: number; clientY: number }) => act('seek', { beat: clip.start + Math.max(0, snap(locate(m).beat)) })
       to(e)
       return drag(e, to)
     }
     if (at.area === 'keys') {
       let pitch = at.pitch
-      transport.noteOn(pitch, 0.7)
+      act('press_key', { pitch })
       return drag(e, (m) => {
         const next = locate(m).pitch
         if (next === pitch) return
-        transport.noteOff(pitch)
-        transport.noteOn(pitch = next, 0.7)
-      }, () => transport.noteOff(pitch))
+        act('release_key', { pitch })
+        act('press_key', { pitch: pitch = next })
+      }, () => act('release_key', { pitch }))
     }
     if (at.area === 'velocity') {
       const paint = (from: number, m: { clientX: number; clientY: number }) => {
@@ -242,8 +235,7 @@ function Roll({ clip, trackId }: { clip: Clip; trackId: string }) {
         let near = visible.filter((n) => n.start >= a && n.start <= b)
         // In a chord, only the selected notes change if any are selected.
         if (near.some((n) => chosen.has(n.id))) near = near.filter((n) => chosen.has(n.id))
-        const hit = new Set(near.map((n) => n.id))
-        if (hit.size) change((notes) => notes.map((n) => (hit.has(n.id) ? { ...n, velocity } : n)), gesture)
+        if (near.length) update(near.map(({ id }) => ({ id, velocity })), gesture)
         last.current.velocity = velocity
         return now.beat
       }
@@ -262,8 +254,7 @@ function Roll({ clip, trackId }: { clip: Clip; trackId: string }) {
         return
       }
       if (!group.has(note.id)) setChosen(group = new Set([note.id]))
-      const before = new Map(clip.notes.filter((n) => group.has(n.id)).map((n) => [n.id, n]))
-      const all = [...before.values()]
+      const all = clip.notes.filter((n) => group.has(n.id))
       last.current = { length: note.length, velocity: note.velocity }
       transport.preview(note.pitch, note.velocity)
       if (hit.end) {
@@ -271,7 +262,7 @@ function Roll({ clip, trackId }: { clip: Clip; trackId: string }) {
           const end = snap(note.start - clip.offset + note.length + locate(m).beat - at.beat) + clip.offset
           const by = Math.max(grid * 0.5, end - note.start) - note.length
           last.current.length = Math.max(0.05, note.length + by)
-          change((notes) => notes.map((n) => { const b = before.get(n.id); return b ? { ...n, length: Math.max(0.05, b.length + by) } : n }), gesture)
+          update(all.map((n) => ({ id: n.id, length: Math.max(0.05, n.length + by) })), gesture)
         })
         return
       }
@@ -281,7 +272,7 @@ function Roll({ clip, trackId }: { clip: Clip; trackId: string }) {
         const lowest = Math.min(...all.map((n) => n.start)) - clip.offset
         const by = Math.max(-lowest, snap(note.start - clip.offset + now.beat - at.beat) + clip.offset - note.start)
         const up = clamp(now.pitch - at.pitch, LOW - Math.min(...all.map((n) => n.pitch)), HIGH - Math.max(...all.map((n) => n.pitch)))
-        change((notes) => notes.map((n) => { const b = before.get(n.id); return b ? { ...n, start: b.start + by, pitch: b.pitch + up } : n }), gesture)
+        update(all.map((n) => ({ id: n.id, start: Math.max(0, n.start + by), pitch: n.pitch + up })), gesture)
         if (note.pitch + up !== heard) transport.preview(heard = note.pitch + up, note.velocity)
       }, (moved) => { if (!moved) setChosen(new Set([note.id])) })
       return
@@ -289,14 +280,14 @@ function Roll({ clip, trackId }: { clip: Clip; trackId: string }) {
 
     if (tool === 'draw' && !e.shiftKey) {
       const start = Math.max(0, snapDown(at.beat)) + clip.offset
-      const note: Note = { id: newId(), start, pitch: at.pitch, ...last.current }
-      change((notes) => [...notes, note], gesture)
-      setChosen(new Set([note.id]))
+      const note = { start, pitch: at.pitch, ...last.current }
+      const id = act('add_notes', { clipId, notes: [note] }, gesture)?.noteIds[0]
+      if (!id) return
       transport.preview(note.pitch, note.velocity)
       drag(e, (m) => {
         const length = Math.max(Math.max(grid, 0.05), snap(locate(m).beat) + clip.offset - start)
         last.current.length = length
-        change((notes) => notes.map((n) => (n.id === note.id ? { ...n, length } : n)), gesture)
+        update([{ id, length }], gesture)
       })
       return
     }
@@ -326,43 +317,31 @@ function Roll({ clip, trackId }: { clip: Clip; trackId: string }) {
   const nudge = (beats: number, pitches: number) => {
     const notes = picked()
     if (!notes.length) return
-    const by = Math.max(beats, clip.offset - Math.min(...notes.map((n) => n.start)))
     if (notes.some((n) => n.pitch + pitches < LOW || n.pitch + pitches > HIGH)) return
-    change((all) => all.map((n) => (chosen.has(n.id) ? { ...n, start: n.start + by, pitch: n.pitch + pitches } : n)))
+    act('move_notes', { clipId, beats, semitones: pitches })
     if (pitches) transport.preview(notes[0].pitch + pitches, notes[0].velocity)
   }
-  const place = (notes: Note[], at: number) => {
-    if (!notes.length) return
-    const first = Math.min(...notes.map((n) => n.start))
-    const made = notes.map((n) => ({ ...n, id: newId(), start: n.start - first + at }))
-    change((all) => [...all, ...made])
-    setChosen(new Set(made.map((n) => n.id)))
-  }
   const actions = {
-    remove: () => { if (chosen.size) change((notes) => notes.filter((n) => !chosen.has(n.id))) },
+    remove: () => { if (chosen.size) act('delete_notes', { clipId }) },
     all: () => setChosen(new Set(visible.map((n) => n.id))),
-    copy: () => { if (chosen.size) clipboard = picked() },
-    paste: () => place(clipboard, clip.offset + Math.max(0, snap(transport.position - clip.start))),
-    duplicate: () => {
-      const notes = picked()
-      if (!notes.length) return
-      const from = Math.min(...notes.map((n) => n.start)), to = Math.max(...notes.map((n) => n.start + n.length))
-      place(notes, from + Math.max(grid, Math.ceil((to - from) / grid - 1e-3) * grid))
-    },
-    quantize: () => change((notes) => quantize(notes, grid === 0.01 ? 0.25 : grid, chosen)),
+    copy: () => { if (chosen.size) act('copy_notes', { clipId }) },
+    cut: () => { if (chosen.size) act('cut_notes', { clipId }) },
+    paste: () => act('paste_notes', { clipId, at: clip.start + Math.max(0, snap(transport.position - clip.start)) }),
+    duplicate: () => { if (chosen.size) act('duplicate_notes', { clipId, grid }) },
+    quantize: () => act('quantize_notes', { clipId, grid: grid === 0.01 ? 0.25 : grid }),
     nudge,
   }
-  const act = useRef(actions)
-  act.current = actions
+  const latest = useRef(actions)
+  latest.current = actions
   const gridRef = useRef(grid)
   gridRef.current = grid
   useEffect(() => {
     const down = (e: KeyboardEvent) => {
       if (store.ui.focus !== 'roll' || isTyping(e.target)) return
-      const a = act.current
+      const a = latest.current
       const slider = e.target instanceof HTMLInputElement
       const run = isCommand(e)
-        ? { a: a.all, c: a.copy, x: () => { a.copy(); a.remove() }, v: a.paste, d: a.duplicate }[e.key.toLowerCase()]
+        ? { a: a.all, c: a.copy, x: a.cut, v: a.paste, d: a.duplicate }[e.key.toLowerCase()]
         : slider ? undefined : {
           Delete: a.remove, Backspace: a.remove, Escape: () => setChosen(new Set()),
           ArrowLeft: () => a.nudge(-gridRef.current, 0), ArrowRight: () => a.nudge(gridRef.current, 0),
@@ -380,7 +359,7 @@ function Roll({ clip, trackId }: { clip: Clip; trackId: string }) {
     const next = clamp(px * factor, 8, 400)
     const s = scroller.current!
     const middle = (s.scrollLeft + s.clientWidth / 2 - KEYS) / px
-    setPx(next)
+    act('set_view', { rollZoom: next })
     requestAnimationFrame(() => { s.scrollLeft = middle * next + KEYS - s.clientWidth / 2 })
   }
   const zoomRef = useRef(zoom)
@@ -397,14 +376,14 @@ function Roll({ clip, trackId }: { clip: Clip; trackId: string }) {
   }, [])
 
   return (
-    <div className="roll" onPointerDownCapture={() => { if (store.ui.focus !== 'roll') store.select({ focus: 'roll', trackId }) }}>
+    <div className="roll" onPointerDownCapture={() => { if (store.ui.focus !== 'roll') { act('select', { trackId }); act('set_view', { focus: 'roll' }) } }}>
       <div className="toolbar">
         <div className="choices" role="group" aria-label="Tool">
-          <button aria-pressed={tool === 'draw'} onClick={() => setTool('draw')} title="Click to add notes, drag to move them, right-click to delete">Draw</button>
-          <button aria-pressed={tool === 'select'} onClick={() => setTool('select')} title="Drag around notes to select them">Select</button>
+          <button aria-pressed={tool === 'draw'} onClick={() => act('set_view', { tool: 'draw' })} title="Click to add notes, drag to move them, right-click to delete">Draw</button>
+          <button aria-pressed={tool === 'select'} onClick={() => act('set_view', { tool: 'select' })} title="Drag around notes to select them">Select</button>
         </div>
         <label className="field">Grid
-          <select value={grid} onChange={(e) => { setGrid(Number(e.target.value)); e.target.blur() }}>
+          <select value={grid} onChange={(e) => { act('set_view', { grid: Number(e.target.value) }); e.target.blur() }}>
             {GRIDS.map(([name, value]) => <option key={name} value={value}>{name}</option>)}
           </select>
         </label>

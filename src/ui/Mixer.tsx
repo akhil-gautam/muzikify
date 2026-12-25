@@ -1,5 +1,6 @@
 import { useRef } from 'react'
-import { updateTrack, type Track } from '../project/model.ts'
+import type { Input } from '../api/index.ts'
+import type { Track } from '../project/model.ts'
 import { showDb, toFader, toGain, toPercent, useFrame, useSong, useStudio, useUi } from './studio.tsx'
 
 function Fader({ label, gain, initial, onChange, peak }: { label: string; gain: number; initial: number; onChange(gain: number): void; peak(): number }) {
@@ -15,26 +16,27 @@ function Fader({ label, gain, initial, onChange, peak }: { label: string; gain: 
 }
 
 function Channel({ track }: { track: Track }) {
-  const { store, transport } = useStudio()
+  const { act, transport } = useStudio()
   const selected = useUi((u) => u.trackId === track.id)
-  const set = (patch: Partial<Track>, gesture?: string) => store.edit((p) => updateTrack(p, track.id, patch), gesture && `${gesture} ${track.id}`)
-  const knob = (label: string, value: number, low: number, high: number, normal: number, show: string, change: (v: number) => Partial<Track>) => (
+  type Patch = Omit<Input<'update_track'>, 'trackId'>
+  const set = (patch: Patch, gesture?: string) => act('update_track', { trackId: track.id, ...patch }, gesture && `${gesture} ${track.id}`)
+  const knob = (label: string, value: number, low: number, high: number, normal: number, show: string, change: (v: number) => Patch) => (
     <label className="knob" title={`${label}. Double-click to reset`}>
       <span>{label}</span><output>{show}</output>
       <input type="range" min={low} max={high} step={(high - low) / 100} value={value} aria-label={`${track.name} ${label}`}
         onChange={(e) => set(change(Number(e.target.value)), label)} onDoubleClick={() => set(change(normal))} />
     </label>
   )
-  const eq = (i: number, label: string) => knob(label, track.eq[i], -18, 18, 0, `${track.eq[i] > 0 ? '+' : ''}${Math.round(track.eq[i])}`.replace('-', '−'),
-    (v) => ({ eq: track.eq.with(i, Math.abs(v) < 0.5 ? 0 : v) as Track['eq'] }))
+  const eq = (i: number, band: 'low' | 'mid' | 'high', label: string) => knob(label, track.eq[i], -18, 18, 0, `${track.eq[i] > 0 ? '+' : ''}${Math.round(track.eq[i])}`.replace('-', '−'),
+    (v) => ({ eq: { [band]: Math.abs(v) < 0.5 ? 0 : v } }))
   const percent = (v: number) => String(Math.round(v * 100))
   return (
     <div className={`channel${selected ? ' selected' : ''}`} role="group" aria-label={track.name} style={{ borderTopColor: track.color }}
-      onPointerDown={() => { if (!selected) store.select({ trackId: track.id }) }}>
+      onPointerDown={() => { if (!selected) act('select', { trackId: track.id }) }}>
       <strong title={track.name}>{track.name}</strong>
       <div className="channel-body">
         <div className="knobs">
-          {eq(2, 'High')}{eq(1, 'Mid')}{eq(0, 'Low')}
+          {eq(2, 'high', 'High')}{eq(1, 'mid', 'Mid')}{eq(0, 'low', 'Low')}
           {knob('Compress', track.compressor, 0, 1, 0, percent(track.compressor), (compressor) => ({ compressor }))}
           {knob('Reverb', track.reverb, 0, 1, 0.3, percent(track.reverb), (reverb) => ({ reverb }))}
           {knob('Echo', track.echo, 0, 1, 0, percent(track.echo), (echo) => ({ echo }))}
@@ -55,7 +57,7 @@ function Channel({ track }: { track: Track }) {
 }
 
 export function Mixer() {
-  const { store, transport } = useStudio()
+  const { act, transport } = useStudio()
   const tracks = useSong((p) => p.tracks)
   const volume = useSong((p) => p.volume)
   return (
@@ -64,7 +66,7 @@ export function Mixer() {
       <div className="channel master" role="group" aria-label="Master">
         <strong>Master</strong>
         <div className="strip">
-          <Fader label="Master" gain={volume} initial={0.8} onChange={(volume) => store.edit((p) => ({ ...p, volume }), 'master')} peak={() => Math.max(...transport.engine.peaks)} />
+          <Fader label="Master" gain={volume} initial={0.8} onChange={(volume) => act('update_song', { volume }, 'master')} peak={() => Math.max(...transport.engine.peaks)} />
           <output>{showDb(volume)}</output>
         </div>
       </div>

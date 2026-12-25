@@ -1,18 +1,24 @@
 // Shared pieces of the interface: access to the song, dragging, icons, menus.
 import { createContext, use, useEffect, useRef, useState, useSyncExternalStore, type PointerEvent, type ReactNode } from 'react'
+import type { Act } from '../api/index.ts'
 import type { Project } from '../project/model.ts'
-import { useStore, type State, type Store } from '../project/store.ts'
-import type { Transport } from '../project/transport.ts'
+import { useStore, type State, type StoreView } from '../project/store.ts'
+import type { TransportState, TransportView } from '../project/transport.ts'
 
-export interface Studio { store: Store; transport: Transport }
+/**
+ * What the interface works with. The song and playback can only be read here:
+ * every change goes through `act`, which runs a command from src/api. That is
+ * what keeps everything the interface can do available over the API and MCP.
+ */
+export interface Studio { store: StoreView; transport: TransportView; act: Act }
 export const StudioContext = createContext<Studio | null>(null)
 export const useStudio = () => use(StudioContext)!
 
 export const useSong = <T,>(pick: (p: Project) => T) => useStore(useStudio().store, (s) => pick(s.project))
 export const useUi = <T,>(pick: (ui: State['ui']) => T) => useStore(useStudio().store, (s) => pick(s.ui))
-export function useTransport() {
+export function useTransport<T>(pick: (s: TransportState) => T) {
   const { transport } = useStudio()
-  return useSyncExternalStore(transport.subscribe, () => transport.state)
+  return useSyncExternalStore(transport.subscribe, () => pick(transport.state))
 }
 
 /** Runs before every screen refresh, for things that move without re-rendering. */
